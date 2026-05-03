@@ -8,7 +8,7 @@ from openai import OpenAI
 
 RSC_BUCKET = os.environ["RSC_BUCKET"]
 VECTOR_BUCKET = os.environ["VECTOR_BUCKET"]
-SSM_OPENAI_KEY = os.environ["SSM_OPENAI_KEY"]
+OPENAI_API_KEY = os.environ["SSM_OPENAI_KEY"]
 
 CHUNK_SIZE = 1000
 BATCH_SIZE = 100
@@ -16,11 +16,6 @@ EMBED_MODEL = "text-embedding-3-small"
 INDEX_KEY = "index.json"
 TARGET_EXTENSIONS = (".md", ".txt")
 
-
-def get_openai_api_key() -> str:
-    ssm = boto3.client("ssm")
-    response = ssm.get_parameter(Name=SSM_OPENAI_KEY, WithDecryption=True)
-    return response["Parameter"]["Value"]
 
 
 def list_documents(s3) -> list[str]:
@@ -98,8 +93,7 @@ def embed_batches(client: OpenAI, texts: list[str]) -> list[list[float]]:
 def main() -> None:
     print("starting ingestion pipeline")
 
-    api_key = get_openai_api_key()
-    openai_client = OpenAI(api_key=api_key)
+    openai_client = OpenAI(api_key=OPENAI_API_KEY)
     s3 = boto3.client("s3")
     enc = tiktoken.encoding_for_model(EMBED_MODEL)
 
