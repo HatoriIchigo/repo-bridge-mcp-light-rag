@@ -1,0 +1,61 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+
+Description: RAG利用API - Lambda + API Gateway (SAM)
+
+Parameters:
+  LambdaRoleArn:
+    Type: String
+    Description: Lambda IAMロールARN（using/infra/ の terraform output lambda_role_arn を使用）
+
+Globals:
+  Function:
+    Timeout: 60
+    MemorySize: 512
+    Runtime: python3.12
+
+Resources:
+  RestApi:
+    Type: AWS::Serverless::Api
+    Properties:
+      Name: rpbrdg-mcp-rag-light
+      StageName: prod
+      Auth:
+        ApiKeyRequired: true
+        UsagePlan:
+          CreateUsagePlan: PER_API
+          UsagePlanName: rpbrdg-mcp-rag-light
+          Throttle:
+            RateLimit: 10
+            BurstLimit: 20
+
+  QueryFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: rpbrdg-mcp-rag-light-query
+      CodeUri: lambda/
+      Handler: handler.lambda_handler
+      Role: !Ref LambdaRoleArn
+      Environment:
+        Variables:
+          VECTOR_BUCKET: rpbrdg-mcp-rag-light
+          SSM_OPENAI_KEY: /rpbrdg-mcp-rag-light/openai-api-key
+          CHAT_MODEL: gpt-4o-mini
+      Events:
+        QueryApi:
+          Type: Api
+          Properties:
+            RestApiId: !Ref RestApi
+            Path: /query
+            Method: post
+
+Outputs:
+  ApiEndpoint:
+    Description: RAG APIエンドポイント
+    Value: !Sub "https://${RestApi}.execute-api.${AWS::Region}.amazonaws.com/prod/query"
+  QueryFunctionArn:
+    Description: Lambda関数ARN
+    Value: !GetAtt QueryFunction.Arn
+  ApiId:
+    Description: API Gateway ID（APIキー値取得コマンド: aws apigateway get-api-keys --include-values）
+    Value: !Ref RestApi

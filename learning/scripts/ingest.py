@@ -3,19 +3,16 @@ import os
 import re
 
 import boto3
-import tiktoken
-from openai import OpenAI
 
 RSC_BUCKET = os.environ["RSC_BUCKET"]
 VECTOR_BUCKET = os.environ["VECTOR_BUCKET"]
-OPENAI_API_KEY = os.environ["SSM_OPENAI_KEY"]
 
-CHUNK_SIZE = 1000
-BATCH_SIZE = 100
-EMBED_MODEL = "text-embedding-3-small"
+CHUNK_SIZE = 2000  # characters
+EMBED_MODEL = "amazon.titan-embed-text-v2:0"
 INDEX_KEY = "index.json"
 TARGET_EXTENSIONS = (".md", ".txt")
 
+bedrock_runtime = boto3.client("bedrock-runtime")
 
 
 def list_documents(s3) -> list[str]:
@@ -34,17 +31,16 @@ def download_text(s3, key: str) -> str:
     return response["Body"].read().decode("utf-8")
 
 
-def split_chunks(text: str, enc: tiktoken.Encoding) -> list[str]:
-    """段落 → 文の順で再帰的に分割し、CHUNK_SIZE トークン以内に収める。"""
+def split_chunks(text: str) -> list[str]:
+    """段落 → 文の順で再帰的に分割し、CHUNK_SIZE 文字以内に収める。"""
     paragraphs = re.split(r"\n{2,}", text.strip())
 
-    # 段落がCHUNK_SIZEを超える場合は文単位に分解してフラット化
     units: list[str] = []
     for para in paragraphs:
         para = para.strip()
         if not para:
             continue
-        if len(enc.encode(para)) <= CHUNK_SIZE:
+        if len(para) <= CHUNK_SIZE:
             units.append(para)
         else:
             sentences = re.split(r"(?<=[。．.!?！？])\s*|\n", para)
@@ -55,7 +51,7 @@ def split_chunks(text: str, enc: tiktoken.Encoding) -> list[str]:
     current_count = 0
 
     for unit in units:
-        count = len(enc.encode(unit))
+        count = len(unit)
         if current and current_count + count > CHUNK_SIZE:
             chunks.append("\n\n".join(current))
             current = []
@@ -80,22 +76,23 @@ def parse_key(key: str) -> tuple[str, str]:
     return project, filename
 
 
-def embed_batches(client: OpenAI, texts: list[str]) -> list[list[float]]:
+def embed_texts(texts: list[str]) -> list[list[float]]:
     embeddings: list[list[float]] = []
-    for i in range(0, len(texts), BATCH_SIZE):
-        batch = texts[i : i + BATCH_SIZE]
-        response = client.embeddings.create(model=EMBED_MODEL, input=batch)
-        embeddings.extend(item.embedding for item in response.data)
-        print(f"  embedded {i + len(batch)} / {len(texts)} chunks")
+    for i, text in enumerate(texts):
+        response = bedrock_runtime.invoke_model(
+            modelId=EMBED_MODEL,
+            body=json.dumps({"inputText": text, "dimensions": 1024, "normalize": True}),
+        )
+        embeddings.append(json.loads(response["body"].read())["embedding"])
+        if (i + 1) % 10 == 0:
+            print(f"  embedded {i + 1} / {len(texts)} chunks")
     return embeddings
 
 
 def main() -> None:
     print("starting ingestion pipeline")
 
-    openai_client = OpenAI(api_key=OPENAI_API_KEY)
     s3 = boto3.client("s3")
-    enc = tiktoken.encoding_for_model(EMBED_MODEL)
 
     keys = list_documents(s3)
     print(f"found {len(keys)} documents")
@@ -104,7 +101,7 @@ def main() -> None:
     for key in keys:
         print(f"processing: {key}")
         text = download_text(s3, key)
-        chunks = split_chunks(text, enc)
+        chunks = split_chunks(text)
         project, filename = parse_key(key)
 
         for i, chunk in enumerate(chunks):
@@ -123,7 +120,7 @@ def main() -> None:
     print(f"total chunks: {len(records)}")
 
     print("generating embeddings...")
-    embeddings = embed_batches(openai_client, [r["content"] for r in records])
+    embeddings = embed_texts([r["content"] for r in records])
 
     index = [
         {
