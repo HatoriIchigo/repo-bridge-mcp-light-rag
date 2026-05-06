@@ -1,0 +1,101 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: RAG学習パイプライン - CodeBuildとIAM（S3バケットは別途作成済みの既存リソースを参照）
+
+Parameters:
+  GitHubRepoUrl:
+    Type: String
+    Default: "https://github.com/HatoriIchigo/repo-bridge-mcp-light-rag"
+    Description: GitHubリポジトリURL
+  RscBucketName:
+    Type: String
+    Default: rpbrdg-mcp-rag-light-rsc
+    Description: 学習元ドキュメント格納バケット名（既存）
+  VectorBucketName:
+    Type: String
+    Default: rpbrdg-mcp-rag-light
+    Description: ベクトルDB格納バケット名（既存）
+
+Resources:
+  CodeBuildRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: rpbrdg-mcp-rag-light-codebuild
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: codebuild.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: rpbrdg-mcp-rag-light-codebuild
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ReadSourceBucket
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:ListBucket
+                Resource:
+                  - !Sub arn:aws:s3:::${RscBucketName}
+                  - !Sub arn:aws:s3:::${RscBucketName}/*
+              - Sid: ReadWriteVectorBucket
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:ListBucket
+                Resource:
+                  - !Sub arn:aws:s3:::${VectorBucketName}
+                  - !Sub arn:aws:s3:::${VectorBucketName}/index.json
+              - Sid: CloudWatchLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource:
+                  - !Sub arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/codebuild/rpbrdg-mcp-rag-light-ingest
+                  - !Sub arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/codebuild/rpbrdg-mcp-rag-light-ingest:*
+
+  CodeBuildProject:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: rpbrdg-mcp-rag-light-ingest
+      Description: RAG学習パイプライン: ドキュメント処理・Embedding生成・index.json保存
+      ServiceRole: !GetAtt CodeBuildRole.Arn
+      TimeoutInMinutes: 60
+      Source:
+        Type: GITHUB
+        Location: !Ref GitHubRepoUrl
+        GitCloneDepth: 1
+        BuildSpec: learning/buildspec.yml
+      Environment:
+        ComputeType: BUILD_GENERAL1_SMALL
+        Image: aws/codebuild/standard:7.0
+        Type: LINUX_CONTAINER
+        ImagePullCredentialsType: CODEBUILD
+        EnvironmentVariables:
+          - Name: RSC_BUCKET
+            Value: !Ref RscBucketName
+          - Name: VECTOR_BUCKET
+            Value: !Ref VectorBucketName
+      Artifacts:
+        Type: NO_ARTIFACTS
+      LogsConfig:
+        CloudWatchLogs:
+          Status: ENABLED
+          GroupName: /aws/codebuild/rpbrdg-mcp-rag-light-ingest
+          StreamName: ''
+
+Outputs:
+  RscBucketName:
+    Description: 学習元ドキュメント格納バケット名
+    Value: !Ref RscBucketName
+  VectorBucketName:
+    Description: ベクトルDB格納バケット名
+    Value: !Ref VectorBucketName
+  CodeBuildProjectName:
+    Description: CodeBuildプロジェクト名
+    Value: !Ref CodeBuildProject

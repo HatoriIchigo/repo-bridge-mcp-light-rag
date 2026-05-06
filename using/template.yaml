@@ -1,61 +1,242 @@
-AWSTemplateFormatVersion: "2010-09-09"
-Transform: AWS::Serverless-2016-10-31
-
-Description: RAG利用API - Lambda + API Gateway (SAM)
+AWSTemplateFormatVersion: '2010-09-09'
+Description: RAG利用 - IAM / Lambda / API Gateway
 
 Parameters:
-  LambdaRoleArn:
+  VectorBucketName:
     Type: String
-    Description: Lambda IAMロールARN（using/infra/ の terraform output lambda_role_arn を使用）
-
-Globals:
-  Function:
-    Timeout: 60
-    MemorySize: 512
-    Runtime: python3.12
+    Default: rpbrdg-mcp-rag-light
+    Description: ベクトルDB格納バケット名（既存）
+  ChatModel:
+    Type: String
+    Default: global.anthropic.claude-haiku-4-5-20251001-v1:0
+    Description: Bedrock チャットモデルID
+  ApiKeyValue:
+    Type: String
+    NoEcho: true
+    MinLength: 20
+    Description: APIキー値（20文字以上）。x-api-keyヘッダーで渡された値と照合する
 
 Resources:
-  RestApi:
-    Type: AWS::Serverless::Api
+  # ── IAM ────────────────────────────────────────────────
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
     Properties:
-      Name: rpbrdg-mcp-rag-light
-      StageName: prod
-      Auth:
-        ApiKeyRequired: true
-        UsagePlan:
-          CreateUsagePlan: PER_API
-          UsagePlanName: rpbrdg-mcp-rag-light
-          Throttle:
-            RateLimit: 10
-            BurstLimit: 20
+      RoleName: rpbrdg-mcp-rag-light-lambda
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: rpbrdg-mcp-rag-light-lambda
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ReadVectorBucket
+                Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub arn:aws:s3:::${VectorBucketName}/index.json
+              - Sid: ReadApiKey
+                Effect: Allow
+                Action: ssm:GetParameter
+                Resource: !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/rpbrdg-mcp-rag-light/api-key
+              - Sid: CloudWatchLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource:
+                  - !Sub arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/rpbrdg-mcp-rag-light-query
+                  - !Sub arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/rpbrdg-mcp-rag-light-query:*
+              - Sid: InvokeBedrock
+                Effect: Allow
+                Action:
+                  - bedrock:InvokeModel
+                  - bedrock:Converse
+                Resource: '*'
 
-  QueryFunction:
-    Type: AWS::Serverless::Function
+  # ── Lambda ─────────────────────────────────────────────
+  LambdaFunction:
+    Type: AWS::Lambda::Function
     Properties:
       FunctionName: rpbrdg-mcp-rag-light-query
-      CodeUri: lambda/
-      Handler: handler.lambda_handler
-      Role: !Ref LambdaRoleArn
+      Description: RAGクエリ処理 - Embedding生成・類似検索・Bedrock推論
+      Runtime: python3.12
+      Handler: index.lambda_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Timeout: 30
+      MemorySize: 256
       Environment:
         Variables:
-          VECTOR_BUCKET: rpbrdg-mcp-rag-light
-          SSM_OPENAI_KEY: /rpbrdg-mcp-rag-light/openai-api-key
-          CHAT_MODEL: gpt-4o-mini
-      Events:
-        QueryApi:
-          Type: Api
-          Properties:
-            RestApiId: !Ref RestApi
-            Path: /query
-            Method: post
+          VECTOR_BUCKET: !Ref VectorBucketName
+          CHAT_MODEL: !Ref ChatModel
+          API_KEY_PARAM: !Ref ApiKeyParameter
+      Code:
+        ZipFile: |
+          import json
+          import os
+
+          import boto3
+
+          s3 = boto3.client("s3")
+          bedrock_runtime = boto3.client("bedrock-runtime")
+          ssm = boto3.client("ssm")
+
+          VECTOR_BUCKET = os.environ["VECTOR_BUCKET"]
+          CHAT_MODEL = os.environ.get("CHAT_MODEL", "global.anthropic.claude-haiku-4-5-20251001-v1:0")
+          EMBED_MODEL = "amazon.titan-embed-text-v2:0"
+          TOP_K = 3
+          INDEX_KEY = "index.json"
+          API_KEY_PARAM = os.environ["API_KEY_PARAM"]
+
+          _index_cache: list | None = None
+          _api_key_cache: str | None = None
+
+
+          def _load_index() -> list:
+              global _index_cache
+              if _index_cache is None:
+                  obj = s3.get_object(Bucket=VECTOR_BUCKET, Key=INDEX_KEY)
+                  _index_cache = json.loads(obj["Body"].read())
+              return _index_cache
+
+
+          def _get_api_key() -> str:
+              global _api_key_cache
+              if _api_key_cache is None:
+                  _api_key_cache = ssm.get_parameter(Name=API_KEY_PARAM)["Parameter"]["Value"]
+              return _api_key_cache
+
+
+          def _cosine_similarity(a: list[float], b: list[float]) -> float:
+              dot = sum(x * y for x, y in zip(a, b))
+              norm_a = sum(x * x for x in a) ** 0.5
+              norm_b = sum(x * x for x in b) ** 0.5
+              return dot / (norm_a * norm_b)
+
+
+          def _get_embedding(text: str) -> list[float]:
+              resp = bedrock_runtime.invoke_model(
+                  modelId=EMBED_MODEL,
+                  body=json.dumps({"inputText": text, "dimensions": 1024, "normalize": True}),
+              )
+              return json.loads(resp["body"].read())["embedding"]
+
+
+          def _search(query_embedding: list[float]) -> list[dict]:
+              scored = [
+                  {"content": item["content"], "score": _cosine_similarity(query_embedding, item["embedding"])}
+                  for item in _load_index()
+              ]
+              scored.sort(key=lambda x: x["score"], reverse=True)
+              return scored[:TOP_K]
+
+
+          def _generate_answer(query: str, chunks: list[dict]) -> str:
+              context = "\n\n".join(f"[{i + 1}] {c['content']}" for i, c in enumerate(chunks))
+              system_prompt = (
+                  "あなたは親切なアシスタントです。"
+                  "以下のコンテキストに基づいて質問に回答してください。"
+                  "コンテキストに情報がない場合はその旨を伝えてください。\n\n"
+                  f"コンテキスト:\n{context}"
+              )
+              resp = bedrock_runtime.converse(
+                  modelId=CHAT_MODEL,
+                  system=[{"text": system_prompt}],
+                  messages=[{"role": "user", "content": [{"text": query}]}],
+              )
+              return resp["output"]["message"]["content"][0]["text"]
+
+
+          def lambda_handler(event: dict, _) -> dict:
+              try:
+                  headers = {k.lower(): v for k, v in (event.get("headers") or {}).items()}
+                  if headers.get("x-api-key") != _get_api_key():
+                      return {"statusCode": 403, "body": json.dumps({"error": "Forbidden"})}
+
+                  body = json.loads(event.get("body") or "{}")
+                  query: str = body.get("query", "").strip()
+                  if not query:
+                      return {"statusCode": 400, "body": json.dumps({"error": "query is required"})}
+
+                  chunks = _search(_get_embedding(query))
+                  answer = _generate_answer(query, chunks)
+
+                  return {
+                      "statusCode": 200,
+                      "headers": {"Content-Type": "application/json"},
+                      "body": json.dumps({"answer": answer, "sources": chunks}, ensure_ascii=False),
+                  }
+
+              except Exception as e:
+                  return {"statusCode": 500, "body": json.dumps({"error": str(e)}, ensure_ascii=False)}
+
+  # ── SSM ────────────────────────────────────────────────
+  ApiKeyParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: /rpbrdg-mcp-rag-light/api-key
+      Type: String
+      Value: !Ref ApiKeyValue
+
+  # ── API Gateway ────────────────────────────────────────
+  RestApi:
+    Type: AWS::ApiGateway::RestApi
+    Properties:
+      Name: rpbrdg-mcp-rag-light
+
+  QueryResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref RestApi
+      ParentId: !GetAtt RestApi.RootResourceId
+      PathPart: query
+
+  QueryMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !Ref QueryResource
+      HttpMethod: POST
+      AuthorizationType: NONE
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${LambdaFunction.Arn}/invocations
+
+  ApiDeployment:
+    Type: AWS::ApiGateway::Deployment
+    DependsOn: QueryMethod
+    Properties:
+      RestApiId: !Ref RestApi
+
+  ApiStage:
+    Type: AWS::ApiGateway::Stage
+    Properties:
+      RestApiId: !Ref RestApi
+      DeploymentId: !Ref ApiDeployment
+      StageName: prod
+      MethodSettings:
+        - ResourcePath: /*
+          HttpMethod: '*'
+          ThrottlingRateLimit: 10
+          ThrottlingBurstLimit: 20
+
+  LambdaInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !GetAtt LambdaFunction.Arn
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${RestApi}/*/*
 
 Outputs:
   ApiEndpoint:
     Description: RAG APIエンドポイント
-    Value: !Sub "https://${RestApi}.execute-api.${AWS::Region}.amazonaws.com/prod/query"
-  QueryFunctionArn:
-    Description: Lambda関数ARN
-    Value: !GetAtt QueryFunction.Arn
-  ApiId:
-    Description: API Gateway ID（APIキー値取得コマンド: aws apigateway get-api-keys --include-values）
-    Value: !Ref RestApi
+    Value: !Sub https://${RestApi}.execute-api.${AWS::Region}.amazonaws.com/prod/query
+  ApiKeyParameterName:
+    Description: APIキーの格納先SSMパラメータ名
+    Value: /rpbrdg-mcp-rag-light/api-key
