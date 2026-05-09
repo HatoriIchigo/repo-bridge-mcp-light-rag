@@ -33,7 +33,7 @@ s3://rpbrdg-mcp-rag-light-rsc/
 CodeBuild
   │  - rpbrdg-mcp-rag-light-rsc からドキュメント取得
   │  - チャンク分割
-  │  - Embedding生成 (OpenAI text-embedding-3-small)
+  │  - Embedding生成 (Amazon Bedrock - Titan Embed Text v2)
   │  - ベクトルデータをJSONとしてS3へ保存
   ▼
 s3://rpbrdg-mcp-rag-light/
@@ -48,11 +48,11 @@ MCPクライアント (Claude Code 等)
 API Gateway (REST API, APIキー認証)
   │
   ▼
-Lambda  (SAMでデプロイ)
+Lambda  (CloudFormationでデプロイ)
   │  - rpbrdg-mcp-rag-light/index.json をロード
-  │  - クエリのEmbedding生成
+  │  - クエリのEmbedding生成 (Amazon Bedrock - Titan Embed Text v2)
   │  - コサイン類似度でベクトル検索
-  │  - コンテキスト付きレスポンス返却
+  │  - コンテキスト付きレスポンス生成 (Amazon Bedrock - Claude)
   ▼
 s3://rpbrdg-mcp-rag-light/index.json
 ```
@@ -68,15 +68,13 @@ s3://rpbrdg-mcp-rag-light/index.json
 | `rpbrdg-mcp-rag-light-rsc` (S3) | 学習元ドキュメントの格納 |
 | `rpbrdg-mcp-rag-light` (S3) | ベクトルDB（index.json）の保存 |
 | CodeBuild | ドキュメント処理・Embedding生成・ベクトルデータS3格納（手動起動） |
-| OpenAI Embeddings API | Embedding生成 |
+| Amazon Bedrock | Embedding生成（Titan Embed Text v2） |
 
 ### 使用ライブラリ（Python 3.12）
 
 | ライブラリ | 用途 |
 | --- | --- |
-| `boto3` | S3アクセス・Parameter Store参照 |
-| `openai` | Embedding生成（text-embedding-3-small） |
-| `tiktoken` | トークン数計算 |
+| `boto3` | S3アクセス・Bedrock Runtime API呼び出し |
 
 ### 学習元ドキュメントのS3構成
 
@@ -92,24 +90,23 @@ s3://rpbrdg-mcp-rag-light-rsc/
 
 ### チャンク分割
 
-- チャンクサイズ: **1000トークン**
-- 分割単位: 段落 → 文 の順で再帰的に分割（`tiktoken` でカウント）
+- チャンクサイズ: **2000文字**
+- 分割単位: 段落 → 文 の順で再帰的に分割
 
 ### Embeddingモデル
 
 | モデル | 次元数 | 用途 |
 | --- | --- | --- |
-| `text-embedding-3-small` | 1536 | 学習時・クエリ時のEmbedding生成 |
+| `amazon.titan-embed-text-v2:0` | 1024 | 学習時・クエリ時のEmbedding生成 |
 
 ### パイプラインの流れ
 
 1. **ドキュメント配置**: ユーザーが `<project>/docs/` 配下に `.md` / `.txt` ファイルをアップロード
 2. **手動起動**: ユーザーがAWSコンソールまたはCLIでCodeBuildを起動
 3. **Build**: CodeBuildが以下を実行
-   - Parameter StoreからOpenAI APIキーを取得
    - `rpbrdg-mcp-rag-light-rsc` を再帰的にリストアップし、全ドキュメントを取得
-   - テキストをチャンク分割（1000トークン）
-   - チャンクを100件ずつバッチ処理してEmbeddingを生成
+   - テキストをチャンク分割（2000文字）
+   - チャンクごとにAmazon BedrockでEmbeddingを生成
    - チャンクテキスト・Embedding・メタデータをJSON形式で `rpbrdg-mcp-rag-light/index.json` へ上書き保存
 
 ### ベクトルDB（index.json）のデータ形式
@@ -119,7 +116,7 @@ s3://rpbrdg-mcp-rag-light-rsc/
   {
     "id": "myproject-foo-0",
     "content": "チャンクのテキスト",
-    "embedding": [0.012, -0.034, 0.078],
+    "embedding": [0.012, -0.034, 0.078, ...],
     "metadata": {
       "project": "myproject",
       "source": "myproject/docs/foo.md",
@@ -162,12 +159,11 @@ phases:
 | API Gateway | エンドポイント公開・APIキー認証・スロットリング |
 | Lambda | S3からベクトルロード・クエリ処理・類似度検索・レスポンス生成 |
 | `rpbrdg-mcp-rag-light` (S3) | ベクトルデータ（index.json）の読み取り |
-| OpenAI Embeddings API | クエリのEmbedding生成（text-embedding-3-small） |
-| OpenAI Chat API | LLM推論 |
+| Amazon Bedrock | クエリのEmbedding生成（Titan Embed Text v2）・LLM推論（Claude） |
 
 ### デプロイ
 
-Lambda・API GatewayはSAMでデプロイする。
+Lambda・API GatewayはCloudFormationでデプロイする。
 
 ### APIエンドポイント
 
@@ -191,7 +187,9 @@ Lambda・API GatewayはSAMでデプロイする。
   "sources": [
     {
       "content": "参照したチャンク",
-      "score": 0.92
+      "score": 0.92,
+      "project": "myproject",
+      "source": "myproject/docs/foo.md"
     }
   ]
 }
@@ -201,16 +199,16 @@ Lambda・API GatewayはSAMでデプロイする。
 
 1. リクエストボディから `query` を取得
 2. S3から `rpbrdg-mcp-rag-light/index.json` をロード（メモリ上に展開）
-3. クエリのEmbeddingを生成（text-embedding-3-small）
+3. クエリのEmbeddingを生成（Amazon Bedrock - Titan Embed Text v2）
 4. 全チャンクとのコサイン類似度を計算し、上位3件を取得
-5. 取得チャンクをコンテキストとしてLLM（OpenAI Chat API）へプロンプト送信
+5. 取得チャンクをコンテキストとしてLLM（Amazon Bedrock - Claude）へプロンプト送信
 6. 回答とソースをJSON形式で返却
 
 ### APIキー認証
 
 - API Gatewayの**Usage Plan + APIキー**を使用
 - 本プロジェクトは検証目的のため、APIキーは1つを使いまわす
-- APIキーはSystems Manager Parameter Storeに格納し、呼び出し元が参照して使用する
+- APIキーはCloudFormationのOutputsから取得可能
 - 呼び出し元はリクエストヘッダー `x-api-key` にキーを付与
 
 ---
@@ -219,8 +217,7 @@ Lambda・API GatewayはSAMでデプロイする。
 
 | 項目 | 方針 |
 | --- | --- |
-| APIキー | API GatewayのUsage Planで管理。1つのキーを使いまわす（検証目的）。Parameter Storeに格納 |
-| IAMロール（CodeBuild） | `rpbrdg-mcp-rag-light-rsc` 読み取り・`rpbrdg-mcp-rag-light` 書き込み・Parameter Store読み取り |
-| IAMロール（Lambda） | `rpbrdg-mcp-rag-light` 読み取り・Parameter Store読み取り |
+| APIキー | API GatewayのUsage Planで管理。1つのキーを使いまわす（検証目的）。CloudFormation Outputsから取得 |
+| IAMロール（CodeBuild） | `rpbrdg-mcp-rag-light-rsc` 読み取り・`rpbrdg-mcp-rag-light` 書き込み・Bedrock InvokeModel |
+| IAMロール（Lambda） | `rpbrdg-mcp-rag-light` 読み取り・Bedrock InvokeModel |
 | S3バケット | パブリックアクセスブロック有効。Lambda・CodeBuildからのみアクセス可 |
-| 秘密情報 | OpenAI APIキーはParameter Storeに格納 |
