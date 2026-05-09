@@ -1,19 +1,19 @@
 AWSTemplateFormatVersion: '2010-09-09'
-Description: RAG学習パイプライン - CodeBuildとIAM（S3バケットは別途作成済みの既存リソースを参照）
+Description: RAG learning pipeline - CodeBuild and IAM (references existing S3 buckets created separately)
 
 Parameters:
   GitHubRepoUrl:
     Type: String
     Default: "https://github.com/HatoriIchigo/repo-bridge-mcp-light-rag"
-    Description: GitHubリポジトリURL
+    Description: GitHub repository URL
   RscBucketName:
     Type: String
     Default: rpbrdg-mcp-rag-light-rsc
-    Description: 学習元ドキュメント格納バケット名（既存）
+    Description: Source document storage bucket name (existing)
   VectorBucketName:
     Type: String
     Default: rpbrdg-mcp-rag-light
-    Description: ベクトルDB格納バケット名（既存）
+    Description: Vector database storage bucket name (existing)
 
 Resources:
   CodeBuildRole:
@@ -58,12 +58,18 @@ Resources:
                 Resource:
                   - !Sub arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/codebuild/rpbrdg-mcp-rag-light-ingest
                   - !Sub arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/codebuild/rpbrdg-mcp-rag-light-ingest:*
+              - Sid: BedrockInvokeModel
+                Effect: Allow
+                Action:
+                  - bedrock:InvokeModel
+                Resource:
+                  - !Sub arn:aws:bedrock:${AWS::Region}::foundation-model/*
 
   CodeBuildProject:
     Type: AWS::CodeBuild::Project
     Properties:
       Name: rpbrdg-mcp-rag-light-ingest
-      Description: RAG学習パイプライン: ドキュメント処理・Embedding生成・index.json保存
+      Description: "RAG learning pipeline; document processing, embedding generation, and index.json storage"
       ServiceRole: !GetAtt CodeBuildRole.Arn
       TimeoutInMinutes: 60
       Source:
@@ -87,15 +93,14 @@ Resources:
         CloudWatchLogs:
           Status: ENABLED
           GroupName: /aws/codebuild/rpbrdg-mcp-rag-light-ingest
-          StreamName: ''
 
 Outputs:
   RscBucketName:
-    Description: 学習元ドキュメント格納バケット名
+    Description: Source document storage bucket name
     Value: !Ref RscBucketName
   VectorBucketName:
-    Description: ベクトルDB格納バケット名
+    Description: Vector database storage bucket name
     Value: !Ref VectorBucketName
   CodeBuildProjectName:
-    Description: CodeBuildプロジェクト名
+    Description: CodeBuild project name
     Value: !Ref CodeBuildProject
